@@ -1,0 +1,185 @@
+/*
+ * Copyright (c) 2023 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Keyboard PCB configuration, preserving the existing Keyboard_Body wiring.
+ * This file uses the nRF52840 SoC definition directly; it does not include
+ * a DK board DTS or its pinctrl configuration.
+ */
+
+#include <zephyr/dt-bindings/pinctrl/nrf-pinctrl.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/led/led.h>
+#include "../../../Lib/inc/kbd_define.h"
+
+/ {
+	chosen {
+		/* Preserve the existing GPREGRET boot-mode storage. */
+		zephyr,boot-mode = &boot_mode0;
+	};
+
+	aliases {
+		keyscan-spi = &spi0;
+		/* TIMER0 belongs to MPSL; TIMER2 belongs to Gazell. */
+		keyscan-timer = &timer3;
+		kbd-knob = &kbd_knob;
+		kbd-rgb = &kbd_rgb;
+		kbd-led-numlock = &kbd_led_numlock;
+		kbd-led-capslock = &kbd_led_capslock;
+		kbd-led-scrolllock = &kbd_led_scrolllock;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		kbd_led_numlock: numlock {
+			gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
+			label = "Num Lock";
+		};
+
+		kbd_led_capslock: capslock {
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			label = "Caps Lock";
+		};
+
+		kbd_led_scrolllock: scrolllock {
+			gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
+			label = "Scroll Lock";
+		};
+	};
+
+	kbd_knob: kbd-knob {
+		compatible = "gpio-qdec";
+		/* A=P0.11, B=P0.25; retain the external bias and direction. */
+		gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>,
+			<&gpio0 25 GPIO_ACTIVE_HIGH>;
+		steps-per-period = <KBD_KNOB_STEPS_PER_PERIOD>;
+		sample-time-us = <KBD_KNOB_SAMPLE_PERIOD_US>;
+		idle-timeout-ms = <100>;
+		zephyr,axis = <INPUT_REL_WHEEL>;
+	};
+
+	zephyr,user {
+		kbd-power-gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;
+		/* RGB is always powered on this PCB; P0.24 is not connected.
+		 * A future switched supply may add rgb-power-gpios here.
+		 */
+		kbd-wake-gpios = <&gpio1 7 (GPIO_ACTIVE_HIGH | GPIO_PULL_DOWN)>;
+		keyscan-load-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+		mode-wire-gpios = <&gpio1 1 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		mode-ble-gpios = <&gpio1 2 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		mode-wireless-gpios = <&gpio1 3 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+	};
+};
+
+/* Preserve the supply and reset configuration of the existing firmware. */
+&reg0 {
+	status = "okay";
+};
+
+&reg1 {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+&uicr {
+	gpio-as-nreset;
+};
+
+&gpio0 {
+	status = "okay";
+	/* Retain the existing reservation mask for this board-only migration. */
+	gpio-reserved-ranges = <0 2>, <6 1>, <8 3>, <17 7>;
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&gpiote {
+	status = "okay";
+};
+
+/* Dedicated scan cadence: 16 MHz / 2^4 = 1 MHz, with a normal IRQ. */
+&timer3 {
+	status = "okay";
+	prescaler = <4>;
+};
+
+&spi0 {
+	compatible = "nordic,nrf-spim";
+	status = "okay";
+	/* 74HC165 CE#: low enables shifting, high inhibits it. */
+	cs-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+	pinctrl-0 = <&kbd_scan_spi0_default>;
+	pinctrl-1 = <&kbd_scan_spi0_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&spi1 {
+	compatible = "nordic,nrf-spim";
+	status = "okay";
+	pinctrl-0 = <&kbd_rgb_spi1_default>;
+	pinctrl-1 = <&kbd_rgb_spi1_sleep>;
+	pinctrl-names = "default", "sleep";
+
+	kbd_rgb: ws2812@0 {
+		compatible = "worldsemi,ws2812-spi";
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+		/* 84 key positions, plus two extra LEDs under the spacebar. */
+		chain-length = <86>;
+		color-mapping = <LED_COLOR_ID_RED LED_COLOR_ID_GREEN LED_COLOR_ID_BLUE>;
+		/* Match the working ws2812_spi example: one 8-bit SPI byte per bit. */
+		bits-per-symbol = <8>;
+		spi-one-frame = <0x70>;
+		spi-zero-frame = <0x40>;
+		reset-delay = <300>;
+	};
+};
+
+&pinctrl {
+	kbd_scan_spi0_default: kbd_scan_spi0_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 27)>,
+				<NRF_PSEL(SPIM_MISO, 0, 26)>;
+		};
+	};
+
+	kbd_scan_spi0_sleep: kbd_scan_spi0_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 27)>,
+				<NRF_PSEL(SPIM_MISO, 0, 26)>;
+			low-power-enable;
+		};
+	};
+
+	kbd_rgb_spi1_default: kbd_rgb_spi1_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_MOSI, 1, 15)>, <NRF_PSEL(SPIM_SCK, 0, 31)>;
+		};
+	};
+
+	kbd_rgb_spi1_sleep: kbd_rgb_spi1_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_MOSI, 1, 15)>, <NRF_PSEL(SPIM_SCK, 0, 31)>;
+			low-power-enable;
+		};
+	};
+};
+
+/* The existing USB sample helper looks up this node label. */
+zephyr_udc0: &usbd {
+	status = "okay";
+};
+
+&gpregret1 {
+	status = "okay";
+
+	boot_mode0: boot_mode@0 {
+		compatible = "zephyr,retention";
+		status = "okay";
+		reg = <0x0 0x1>;
+	};
+};

@@ -1,0 +1,28 @@
+/*
+ * Copyright (c) 2023 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Select explicitly with DTC_OVERLAY_FILE when building Keyboard_Body for
+ * brian_kbd/nrf52840. The original app.overlay remains available for the DK.
+ * Physical hardware is configured by this board's hardware.dtsi.
+ */
+
+/* hardware.dtsi normally loads these constants first. Avoid requesting the
+ * header again through a relative overlay path: GCC can record both path
+ * spellings, which become duplicate Ninja regeneration outputs on Windows.
+ */
+#ifndef KBD_DEFINE_H
+#include "../../../Lib/inc/kbd_define.h"
+#endif
+
+/ {
+	hid_dev_0: hid_dev_0 {
+		compatible = "zephyr,hid-device";
+		label = "HID0";
+		protocol-code = "keyboard";
+		in-report-size = <64>;
+		in-polling-period-us = <KBD_HID_REPORT_POLLING_PERIOD_US>;
+		/* LED output reports use the control endpoint SET_REPORT path. */
+	};
+};

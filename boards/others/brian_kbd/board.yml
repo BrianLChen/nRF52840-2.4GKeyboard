@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+board:
+  name: brian_kbd
+  full_name: Brian nRF52840 Keyboard
+  vendor: others
+  socs:
+    - name: nrf52840

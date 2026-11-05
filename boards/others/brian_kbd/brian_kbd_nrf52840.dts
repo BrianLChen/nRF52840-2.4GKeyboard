@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/dts-v1/;
+
+#include <nordic/nrf52840_qiaa.dtsi>
+/* Retain the current internal flash layout, including Settings/NVS storage. */
+#include <nordic/nrf52840_partition.dtsi>
+#include "hardware.dtsi"
+
+/ {
+	model = "Brian nRF52840 Keyboard";
+	compatible = "brian,kbd-nrf52840";
+};

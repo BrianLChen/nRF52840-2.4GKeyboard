@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Keep the MPU and stack protection used by the existing keyboard build.
+CONFIG_ARM_MPU=y
+CONFIG_HW_STACK_PROTECTION=y
+CONFIG_GPIO=y
+
+# Preserve the current firmware's external 32.768 kHz crystal configuration.
+CONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=y
+CONFIG_CLOCK_CONTROL_NRF_K32SRC_50PPM=y
