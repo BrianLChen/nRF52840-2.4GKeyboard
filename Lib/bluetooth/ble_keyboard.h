@@ -8,6 +8,8 @@
 /* Call once, only in BLE mode. Mode changes reboot the device. */
 int kbd_ble_init(void);
 void kbd_ble_handle_actions(uint8_t actions);
+/* Scan-thread query: HIDS link exists; independent of CCC/report readiness. */
+bool kbd_ble_connected(void);
 bool kbd_ble_keyboard_ready(void);
 bool kbd_ble_consumer_ready(void);
 /* Nonblocking scan-thread check: application TX queue drained for this epoch.

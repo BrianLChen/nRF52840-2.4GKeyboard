@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include <zephyr/device.h>
+#include <zephyr/drivers/counter.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/hwinfo.h>
 #include <zephyr/drivers/usb/usb_buf.h>
@@ -36,6 +37,7 @@
 #include <keymap.h>
 #include <keyscan_spi.h>
 #include <knob.h>
+#include <rgb.h>
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(main, KBD_LOG_LEVEL);
 
@@ -61,6 +63,11 @@ static const struct gpio_dt_spec kb_leds[KB_LED_COUNT] = {
     GPIO_DT_SPEC_GET_OR(DT_ALIAS(kbd_led_capslock), gpios, {0}),
     GPIO_DT_SPEC_GET_OR(DT_ALIAS(kbd_led_scrolllock), gpios, {0}),
 };
+
+/* Not part of the HID LED bitmask: only the active wireless link controls it. */
+static const struct gpio_dt_spec connection_led =
+    GPIO_DT_SPEC_GET_OR(DT_ALIAS(kbd_led_connection), gpios, {0});
+static bool connection_led_on;
 
 enum keyboard_mode
 {
@@ -108,6 +115,9 @@ static atomic_t usb_tx_busy;
 static atomic_t usb_input_epoch;
 static uint8_t keyboard_report_prev[KBD_HID_KEYBOARD_REPORT_BYTES];
 static uint8_t consumer_report_prev[KBD_HID_CONSUMER_REPORT_BYTES];
+/* Latest debounced matrix state, separate from queued historical snapshots. */
+static uint8_t physical_keyboard[KBD_HID_KEYBOARD_REPORT_BYTES];
+static uint8_t physical_consumer[KBD_HID_CONSUMER_REPORT_BYTES];
 
 static uint32_t kb_duration;
 static atomic_t kb_ready;
@@ -115,37 +125,115 @@ static atomic_t kb_ready;
 static atomic_t usb_led_state;
 static uint8_t keyboard_led_state;
 
-/*
- * Timer ISR only releases the scan loop. SPI scan, debounce, keymap, and USB/
- * Gazell report work stay in thread context.
+#define KBD_SCAN_TIMER_NODE DT_ALIAS(keyscan_timer)
+BUILD_ASSERT(DT_NODE_HAS_COMPAT(KBD_SCAN_TIMER_NODE, nordic_nrf_timer),
+             "Scanning requires an nRF hardware TIMER");
+BUILD_ASSERT(!DT_SAME_NODE(KBD_SCAN_TIMER_NODE, DT_NODELABEL(timer0)) &&
+             !DT_SAME_NODE(KBD_SCAN_TIMER_NODE, DT_NODELABEL(timer2)),
+             "TIMER0 belongs to MPSL; TIMER2 belongs to Gazell");
+BUILD_ASSERT(!DT_PROP_OR(KBD_SCAN_TIMER_NODE, zli, 0),
+             "The scan IRQ uses k_sem_give and must not be zero-latency");
+static const struct device *const scan_timer = DEVICE_DT_GET(KBD_SCAN_TIMER_NODE);
+
+/* The counter driver uses CC0 + COMPARE0_CLEAR to repeat in hardware, without
+ * k_timer/RTC tick rounding or software rearming. Only wake the scan thread:
+ * synchronous SPI, debounce, keymap and transport work must stay outside ISR.
  */
-static void scan_timer_expiry(struct k_timer *timer)
+static void scan_timer_expiry(const struct device *dev, void *user_data)
 {
-    ARG_UNUSED(timer);
+    ARG_UNUSED(dev);
+    ARG_UNUSED(user_data);
 
     k_sem_give(&scan_sem);
 }
 
-K_TIMER_DEFINE(scan_timer, scan_timer_expiry, NULL);
+static void keyboard_wait_for_scan(void)
+{
+    /* Notifications accumulated during the preceding scan/report work are
+     * already late. Wait for a fresh hardware event instead of catching up
+     * continuously and starving lower-priority threads. The TIMER keeps its
+     * configured 200 us cadence; an overloaded scan skips expired slots.
+     */
+    k_sem_reset(&scan_sem);
+    k_sem_take(&scan_sem, K_FOREVER);
+}
 
 static uint32_t scan_period_us;
 static bool scan_succeeded;
 
+static int keyboard_scan_stop(void)
+{
+    if (!device_is_ready(scan_timer))
+    {
+        return -ENODEV;
+    }
+    const struct counter_top_cfg stopped = {
+        .ticks = counter_get_max_top_value(scan_timer),
+        .callback = NULL,
+    };
+    /* STOP alone leaves compare interrupts enabled. Remove the callback and
+     * clear the event before dropping queued wakeups, also on BLE rate changes.
+     */
+    unsigned int key = irq_lock();
+    int ret = counter_stop(scan_timer);
+    if (ret == 0)
+    {
+        ret = counter_set_top_value(scan_timer, &stopped);
+        scan_period_us = 0;
+        k_sem_reset(&scan_sem);
+    }
+    irq_unlock(key);
+    return ret;
+}
+
 /* Only the scan thread changes timer/debounce units. Bluetooth callbacks
  * publish their requested period through kbd_ble_scan_period_us().
  */
-static void keyboard_scan_set_period(uint32_t period_us)
+static int keyboard_scan_set_period(uint32_t period_us)
 {
+    if (period_us == 0U)
+    {
+        return -EINVAL;
+    }
     if (period_us == scan_period_us)
     {
-        return;
+        return 0;
     }
-    k_timer_stop(&scan_timer);
-    k_sem_reset(&scan_sem);
+    if (!device_is_ready(scan_timer))
+    {
+        return -ENODEV;
+    }
+    /* One hardware tick must equal one microsecond for every configured mode. */
+    if (counter_get_frequency(scan_timer) != 1000000U ||
+        period_us > counter_get_max_top_value(scan_timer))
+    {
+        return -EINVAL;
+    }
+    int ret = keyboard_scan_stop();
+    if (ret != 0)
+    {
+        return ret;
+    }
+    const struct counter_top_cfg cfg = {
+        /* nRF TIMER clears at COMPARE0: 200 ticks means 200 us, not 199. */
+        .ticks = period_us,
+        .callback = scan_timer_expiry,
+    };
+    ret = counter_set_top_value(scan_timer, &cfg);
+    if (ret != 0)
+    {
+        return ret;
+    }
     debounce_set_scan_period_us(period_us);
+    ret = counter_start(scan_timer);
+    if (ret != 0)
+    {
+        (void)keyboard_scan_stop();
+        return ret;
+    }
     scan_period_us = period_us;
-    k_timer_start(&scan_timer, K_USEC(period_us), K_USEC(period_us));
-    LOG_INF("Matrix scan period: %u us", period_us);
+    LOG_INF("Hardware TIMER scan period: %u us", period_us);
+    return 0;
 }
 
 static void keyboard_report_init(void)
@@ -158,7 +246,9 @@ static void keyboard_report_init(void)
     consumer_report[0] = KBD_HID_REPORT_ID_CONSUMER;
     keyboard_report_prev[0] = KBD_HID_REPORT_ID_KEYBOARD;
     consumer_report_prev[0] = KBD_HID_REPORT_ID_CONSUMER;
-    kbd_report_physical_reset(keyboard_report, consumer_report);
+    memcpy(physical_keyboard, keyboard_report, sizeof(physical_keyboard));
+    memcpy(physical_consumer, consumer_report, sizeof(physical_consumer));
+    kbd_report_reset(physical_keyboard, physical_consumer);
 }
 
 /* All transports share the same active-low status LED GPIOs. */
@@ -182,7 +272,38 @@ static int keyboard_leds_init(void)
             return ret;
         }
     }
+    if (connection_led.port != NULL)
+    {
+        if (!gpio_is_ready_dt(&connection_led))
+        {
+            LOG_ERR("Connection LED GPIO is not ready");
+            return -ENODEV;
+        }
+        int ret = gpio_pin_configure_dt(&connection_led, GPIO_OUTPUT_INACTIVE);
+        if (ret != 0)
+        {
+            LOG_ERR("Failed to configure connection LED, %d", ret);
+            return ret;
+        }
+    }
+    connection_led_on = false;
     return 0;
+}
+
+/* GPIO writes stay in the scan thread, not Bluetooth/Gazell callbacks. */
+static void keyboard_connection_led_set(bool connected)
+{
+    if (connection_led.port == NULL || connected == connection_led_on)
+    {
+        return;
+    }
+    int ret = gpio_pin_set_dt(&connection_led, connected ? 1 : 0);
+    if (ret != 0)
+    {
+        LOG_ERR("Failed to update connection LED, %d", ret);
+        return; /* Keep the old state so the next scan retries. */
+    }
+    connection_led_on = connected;
 }
 
 static void keyboard_leds_set_state(uint8_t led_state)
@@ -208,6 +329,7 @@ static void keyboard_leds_set_state(uint8_t led_state)
 static void keyboard_leds_clear(void)
 {
     keyboard_leds_set_state(0);
+    keyboard_connection_led_set(false);
 }
 
 static int keyboard_leds_set_report(const uint8_t id, const uint16_t len,
@@ -250,19 +372,60 @@ static int keyboard_leds_set_report(const uint8_t id, const uint16_t len,
     return 0;
 }
 
-static void keyboard_report_load_physical(void)
+static void keyboard_report_load_snapshot(void)
 {
-    kbd_report_physical_get(keyboard_report, consumer_report);
+    kbd_report_get(keyboard_report, consumer_report);
 }
 
-/* Session changes discard old physical input, without moving report slots. */
+/* Session changes discard old physical/macro input without moving report slots.
+ * The caller must disable the old macro before resynchronizing the queue.
+ */
 static void keyboard_report_resync(void)
 {
-    uint8_t physical_keyboard[KBD_HID_KEYBOARD_REPORT_BYTES];
-    uint8_t physical_consumer[KBD_HID_CONSUMER_REPORT_BYTES];
-
     hid_report_build_nkro(physical_keyboard, physical_consumer);
-    kbd_report_physical_reset(physical_keyboard, physical_consumer);
+    kbd_report_reset(physical_keyboard, physical_consumer);
+}
+
+static void keyboard_report_capture_current(void)
+{
+    uint8_t merged[KBD_HID_KEYBOARD_REPORT_BYTES];
+
+    memcpy(merged, physical_keyboard, sizeof(merged));
+    kbd_macro_apply(merged, active_mode == KEYBOARD_MODE_BLE ?
+                    KBD_HID_6KRO_KEY_COUNT : 0);
+    if (!kbd_report_capture(merged, physical_consumer))
+    {
+        /* Bounded memory cannot preserve an unlimited disconnected history.
+         * Stop macro generation and retain a physical-only final state so
+         * overload cannot leave a macro-owned key stuck down.
+         */
+        if (kbd_macro_active())
+        {
+            kbd_macro_cancel();
+            (void)kbd_report_capture(physical_keyboard, physical_consumer);
+        }
+        LOG_WRN("Input snapshot queue full; retaining physical state");
+    }
+}
+
+static void keyboard_macro_capture_due(uint64_t now_ms)
+{
+    /* Capture every due frame, not just the last one. A late scan must not
+     * erase a short press/release that occurred between two scan callbacks.
+     */
+    while (kbd_macro_next_frame(now_ms))
+    {
+        keyboard_report_capture_current();
+    }
+}
+
+static void keyboard_macro_finish(bool transport_idle)
+{
+    /* Drain gates cleanup/restart only, never the macro's frame clock. */
+    if (transport_idle && !kbd_report_pending())
+    {
+        kbd_macro_report_drained();
+    }
 }
 
 static bool keyboard_report_slot_due(uint32_t period_us)
@@ -272,6 +435,37 @@ static bool keyboard_report_slot_due(uint32_t period_us)
 
 static void keyboard_handle_actions(uint8_t actions)
 {
+#if KBD_RGB_ENABLE
+    uint8_t rgb_actions = keymap_take_rgb_actions();
+    static const enum rgb_command rgb_commands[] = {
+        RGB_COMMAND_TOGGLE, RGB_COMMAND_COLOR_NEXT,
+        RGB_COMMAND_BRIGHTNESS_UP, RGB_COMMAND_BRIGHTNESS_DOWN,
+        RGB_COMMAND_MODE_NEXT, RGB_COMMAND_SPEED_UP, RGB_COMMAND_SPEED_DOWN,
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(rgb_commands); i++)
+    {
+        if (rgb_actions & (KBD_RGB_ACTION_TOGGLE << i))
+        {
+            int ret = rgb_control(rgb_commands[i]);
+            if (ret != 0)
+            {
+                LOG_WRN("RGB command queue rejected action %u, %d", (unsigned int)i, ret);
+            }
+        }
+    }
+
+    uint8_t presses[KBD_MATRIX_SCAN_BYTES];
+    keymap_take_rgb_presses(presses);
+    for (uint16_t key = 0; key < KBD_KEY_COUNT; ++key)
+    {
+        if (presses[key / 8U] & (1U << (key % 8U)))
+        {
+            rgb_key_press(key);
+        }
+    }
+
+#endif
     /* Cancel/session actions win over starts in the same scan. */
     if (actions & (KBD_ACTION_MACRO_CANCEL | KBD_ACTION_PAIRING |
                    KBD_ACTION_DEVICE_SWITCH))
@@ -305,6 +499,12 @@ static bool keyboard_scan_once(void)
 
     LOG_DBG("Main thread: Scan");
 
+    /* Macro deadlines use uptime, not USB/BLE/Gazell acceptance or completion.
+     * Use the last physical state for elapsed frames before this new sample.
+     * Even a failed SPI read must not freeze the macro's release schedule.
+     */
+    keyboard_macro_capture_due((uint64_t)k_uptime_get());
+
     /*
      * keyscan_read() writes raw scan bits into key_state. debounce_update()
      * then converts those raw bits into stable press_status values.
@@ -320,13 +520,10 @@ static bool keyboard_scan_once(void)
     if (debounce_update())
     {
         keyboard_handle_actions(keymap_update_actions());
-        uint8_t physical_keyboard[KBD_HID_KEYBOARD_REPORT_BYTES];
-        uint8_t physical_consumer[KBD_HID_CONSUMER_REPORT_BYTES];
         hid_report_build_nkro(physical_keyboard, physical_consumer);
-        if (!kbd_report_capture(physical_keyboard, physical_consumer))
-        {
-            LOG_WRN("Physical report queue full; retaining latest state");
-        }
+        /* A newly triggered macro can have an immediate (at_ms=0) frame. */
+        keyboard_macro_capture_due((uint64_t)k_uptime_get());
+        keyboard_report_capture_current();
         LOG_INF("Debounced key state changed");
         keyscan_log_changes();
         return true;
@@ -335,15 +532,13 @@ static bool keyboard_scan_once(void)
     return false;
 }
 
-/* A report slot consumes one physical snapshot. Full transport queues leave
- * it pending for the next slot; macro/knob progression follows these slots. */
+/* A report slot consumes one already merged snapshot. Full transport queues
+ * leave it pending; they do not control macro generation in the scan loop. */
 static void wireless_submit_keymap_reports(void)
 {
     int ret = 0;
 
-    keyboard_report_load_physical();
-    kbd_macro_apply(keyboard_report, (uint64_t)k_uptime_get(),
-                    kbd_gzll_tx_idle(), 0);
+    keyboard_report_load_snapshot();
     consumer_report[1] = knob_report_apply(consumer_report[1]);
 
     if (memcmp(keyboard_report_prev, keyboard_report,
@@ -356,12 +551,6 @@ static void wireless_submit_keymap_reports(void)
             memcpy(keyboard_report_prev, keyboard_report,
                    sizeof(keyboard_report_prev));
         }
-    }
-
-    if (ret == 0)
-    {
-        /* Includes an unchanged union, e.g. a physically held macro key. */
-        kbd_macro_report_accepted();
     }
 
     if (memcmp(consumer_report_prev, consumer_report,
@@ -379,8 +568,9 @@ static void wireless_submit_keymap_reports(void)
     if (!memcmp(keyboard_report_prev, keyboard_report, sizeof(keyboard_report_prev)) &&
         !memcmp(consumer_report_prev, consumer_report, sizeof(consumer_report_prev)))
     {
-        kbd_report_physical_accepted();
+        kbd_report_accepted();
     }
+    keyboard_macro_finish(kbd_gzll_tx_idle());
 }
 
 static int keyboard_submit_report(const struct device *hid_dev,
@@ -438,9 +628,7 @@ static void keyboard_submit_keymap_reports(const struct device *hid_dev,
     int ret = 0;
     atomic_val_t epoch = atomic_get(&usb_input_epoch);
 
-    keyboard_report_load_physical();
-    kbd_macro_apply(keyboard_report, (uint64_t)k_uptime_get(),
-                    !atomic_get(&usb_tx_busy), 0);
+    keyboard_report_load_snapshot();
     consumer_report[1] = knob_report_apply(consumer_report[1]);
 
     for (size_t i = 1; i < sizeof(keyboard_report); i++)
@@ -467,12 +655,6 @@ static void keyboard_submit_keymap_reports(const struct device *hid_dev,
         }
     }
 
-    if (ret == 0 && atomic_get(&kb_ready) && !usbd_is_suspended(sample_usbd) &&
-        epoch == atomic_get(&usb_input_epoch))
-    {
-        kbd_macro_report_accepted();
-    }
-
     if (memcmp(consumer_report_prev, consumer_report,
                sizeof(consumer_report_prev)) != 0)
     {
@@ -492,7 +674,8 @@ static void keyboard_submit_keymap_reports(const struct device *hid_dev,
         !memcmp(keyboard_report_prev, keyboard_report, sizeof(keyboard_report_prev)) &&
         !memcmp(consumer_report_prev, consumer_report, sizeof(consumer_report_prev)))
     {
-        kbd_report_physical_accepted();
+        kbd_report_accepted();
+        keyboard_macro_finish(!atomic_get(&usb_tx_busy));
     }
 }
 
@@ -619,6 +802,11 @@ static void mode_switch_work_handler(struct k_work *work)
         /* Reset releases the previous USB/radio resources before mode init. */
         LOG_INF("Mode switch %u -> %u, rebooting",
                 (unsigned int)active_mode, (unsigned int)mode);
+        int ret = rgb_flush_settings();
+        if (ret != 0)
+        {
+            LOG_ERR("RGB settings flush before mode switch failed, %d", ret);
+        }
         sys_reboot(SYS_REBOOT_COLD);
         return;
     }
@@ -736,12 +924,15 @@ static int peripheral_init(void)
         return ret;
     }
 
-    keyboard_scan_set_period(active_mode == KEYBOARD_MODE_BLE ?
-                             kbd_ble_scan_period_us() :
-                             (active_mode == KEYBOARD_MODE_WIRED ?
-                              KBD_USB_SCAN_PERIOD_US : KBD_GZLL_SCAN_PERIOD_US));
-
-    return 0;
+    ret = keyboard_scan_set_period(active_mode == KEYBOARD_MODE_BLE ?
+                                   kbd_ble_scan_period_us() :
+                                   (active_mode == KEYBOARD_MODE_WIRED ?
+                                    KBD_USB_SCAN_PERIOD_US : KBD_GZLL_SCAN_PERIOD_US));
+    if (ret != 0)
+    {
+        LOG_ERR("Failed to start scan TIMER, %d", ret);
+    }
+    return ret;
 }
 
 static bool keyboard_any_key_down(void)
@@ -786,7 +977,11 @@ static void wireless_sleep_prepare(void)
     {
         goto reboot;
     }
-    k_timer_stop(&scan_timer);
+    ret = keyboard_scan_stop();
+    if (ret != 0)
+    {
+        goto reboot;
+    }
     /* A disconnect may take time. Recheck physical input before removing SPI. */
     ret = keyscan_read();
     if (ret != 0)
@@ -799,7 +994,11 @@ static void wireless_sleep_prepare(void)
         goto reboot;
     }
     keyboard_leds_clear();
-    ret = knob_suspend();
+    ret = rgb_suspend();
+    if (ret == 0)
+    {
+        ret = knob_suspend();
+    }
     if (ret == 0)
     {
         ret = keyscan_suspend();
@@ -914,13 +1113,15 @@ static int wireless_24g_mode_run(void)
 
     while (true)
     {
-        k_sem_take(&scan_sem, K_FOREVER);
+        keyboard_wait_for_scan();
         kbd_gzll_process();
         bool connected = kbd_gzll_connected();
         if (!connected && previous_connected && kbd_macro_active())
         {
             /* Old composite snapshots must not replay a macro on reconnect. */
             kbd_gzll_discard_pending();
+            kbd_macro_set_enabled(false);
+            keyboard_report_resync();
             memset(keyboard_report_prev, 0xff, sizeof(keyboard_report_prev));
             memset(consumer_report_prev, 0xff, sizeof(consumer_report_prev));
         }
@@ -944,6 +1145,7 @@ static int wireless_24g_mode_run(void)
             wireless_submit_keymap_reports();
         }
         kbd_gzll_process();
+        keyboard_connection_led_set(kbd_gzll_connected());
         uint8_t led_state = kbd_gzll_led_state();
         if (led_state != keyboard_led_state)
         {
@@ -985,8 +1187,14 @@ static int ble_mode_run(void)
      */
     while (true)
     {
-        keyboard_scan_set_period(kbd_ble_scan_period_us());
-        k_sem_take(&scan_sem, K_FOREVER);
+        ret = keyboard_scan_set_period(kbd_ble_scan_period_us());
+        if (ret != 0)
+        {
+            LOG_ERR("Failed to change BLE scan TIMER period, %d", ret);
+            return ret;
+        }
+        keyboard_wait_for_scan();
+        keyboard_connection_led_set(kbd_ble_connected());
         uint32_t epoch = kbd_ble_input_epoch();
         if (epoch != input_epoch)
         {
@@ -1056,7 +1264,7 @@ static int ble_mode_run(void)
         {
             continue;
         }
-        keyboard_report_load_physical();
+        keyboard_report_load_snapshot();
         if (wait_for_release)
         {
             /* Include consumed Fn/macro keys: holding a trigger across a
@@ -1073,20 +1281,9 @@ static int ble_mode_run(void)
             knob_reset();
             kbd_macro_set_enabled(false);
         }
-        else
-        {
-            kbd_macro_apply(keyboard_report, (uint64_t)k_uptime_get(),
-                            kbd_ble_tx_idle(input_epoch), KBD_HID_6KRO_KEY_COUNT);
-        }
-
         hid_report_nkro_to_6kro(keyboard_report, six_kro);
         ret = kbd_ble_submit_keyboard(six_kro, input_epoch);
         bool keyboard_accepted = ret == 0;
-        if (ret == 0 && input_epoch == kbd_ble_input_epoch())
-        {
-            kbd_macro_report_accepted();
-        }
-
         bool consumer_accepted = true;
         if (kbd_ble_consumer_ready())
         {
@@ -1108,7 +1305,8 @@ static int ble_mode_run(void)
         }
         if (keyboard_accepted && consumer_accepted && input_epoch == kbd_ble_input_epoch())
         {
-            kbd_report_physical_accepted();
+            kbd_report_accepted();
+            keyboard_macro_finish(kbd_ble_tx_idle(input_epoch));
         }
     }
 
@@ -1349,7 +1547,7 @@ static int wired_mode_run(void)
     atomic_val_t input_epoch = -1;
     while (true)
     {
-        k_sem_take(&scan_sem, K_FOREVER);
+        keyboard_wait_for_scan();
         atomic_val_t epoch = atomic_get(&usb_input_epoch);
         if (epoch != input_epoch)
         {
@@ -1395,10 +1593,17 @@ int main(void)
     }
 
     /*
-     * Main thread owns scan/debounce/report work, so it runs above the RGB
-     * thread. The scan timer only wakes this thread; it does not do SPI work.
+     * Main thread owns scan/debounce/report work and preempts RGB calculation.
+     * Waiting for fresh scan events leaves CPU time for the background worker.
      */
     k_thread_priority_set(k_current_get(), KBD_MAIN_THREAD_PRIORITY);
+
+    /* Initialize RGB before waiting for a valid mode contact. */
+    ret = rgb_init();
+    if (ret != 0)
+    {
+        return ret;
+    }
 
     ret = mode_gpio_init();
     if (ret != 0)
@@ -1447,13 +1652,19 @@ int main(void)
     switch (mode)
     {
     case KEYBOARD_MODE_WIRELESS_24G:
-        return wireless_24g_mode_run();
+        ret = wireless_24g_mode_run();
+        break;
     case KEYBOARD_MODE_BLE:
-        return ble_mode_run();
+        ret = ble_mode_run();
+        break;
     case KEYBOARD_MODE_WIRED:
     default:
-        return wired_mode_run();
+        ret = wired_mode_run();
+        break;
     }
 
-    return 0;
+    /* A transport initialization failure must not leave a 5 kHz IRQ running. */
+    keyboard_leds_clear();
+    (void)keyboard_scan_stop();
+    return ret;
 }

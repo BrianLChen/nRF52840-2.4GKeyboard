@@ -29,6 +29,7 @@
 		kbd-led-numlock = &kbd_led_numlock;
 		kbd-led-capslock = &kbd_led_capslock;
 		kbd-led-scrolllock = &kbd_led_scrolllock;
+		kbd-led-connection = &kbd_led_connection;
 	};
 
 	leds {
@@ -47,6 +48,14 @@
 		kbd_led_scrolllock: scrolllock {
 			gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
 			label = "Scroll Lock";
+		};
+
+		/* Wireless link indicator, separate from the USB/HID lock LEDs.
+		 * Change this GPIO/polarity for a different PCB.
+		 */
+		kbd_led_connection: connection {
+			gpios = <&gpio0 16 GPIO_ACTIVE_LOW>;
+			label = "Wireless Connection";
 		};
 	};
 
@@ -119,13 +128,22 @@
 
 &spi1 {
 	compatible = "nordic,nrf-spim";
+#if KBD_RGB_ENABLE
 	status = "okay";
+#else
+	status = "disabled";
+#endif
 	pinctrl-0 = <&kbd_rgb_spi1_default>;
 	pinctrl-1 = <&kbd_rgb_spi1_sleep>;
 	pinctrl-names = "default", "sleep";
 
 	kbd_rgb: ws2812@0 {
 		compatible = "worldsemi,ws2812-spi";
+#if KBD_RGB_ENABLE
+		status = "okay";
+#else
+		status = "disabled";
+#endif
 		reg = <0>;
 		spi-max-frequency = <4000000>;
 		/* 84 key positions, plus two extra LEDs under the spacebar. */

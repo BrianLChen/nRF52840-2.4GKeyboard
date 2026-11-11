@@ -16,6 +16,8 @@
  *
  * USB/Gazell have independent scan settings, separate from report rates.
  * BLE has a separate fixed/dynamic scan setting.
+ * Body scanning uses the DTS keyscan-timer hardware TIMER at 1 MHz; periods
+ * below are hardware microseconds, not rounded Zephyr system-clock ticks.
  * debounce_set_scan_period_us() scales the counter
  * threshold for the active period, with at least two samples per transition.
  */
@@ -33,7 +35,7 @@
  */
 /* Default debounce units/legacy keyscan interval; active modes set runtime units. */
 #define KBD_SCAN_PERIOD_US KBD_USB_SCAN_PERIOD_US
-/* Debounced physical transitions waiting for a report slot. */
+/* Physical + macro snapshots waiting for a report slot (legacy define name). */
 #define KBD_PHYSICAL_REPORT_QUEUE_SIZE 32
 #define KBD_DEBOUNCE_TIME_US 2000
 #define KBD_DEBOUNCE_MIN_SAMPLES 2
@@ -41,8 +43,12 @@
 #define KBD_DEBOUNCE_COUNTER_THRESHOLD \
 	((KBD_DEBOUNCE_TIME_US + KBD_SCAN_PERIOD_US - 1) / KBD_SCAN_PERIOD_US)
 
-/* Four A/B transitions per electrical cycle, matching one old A falling edge. */
-#define KBD_KNOB_STEPS_PER_PERIOD 4
+/* A/B transitions per detent: 2 for 15 pulses/30 detents, 4 for a full cycle. */
+#define KBD_KNOB_STEPS_PER_PERIOD 2
+#ifndef KBD_KNOB_REVERSE_DIRECTION
+/* 1: positive gpio-qdec steps select CW; 0: original mapping (negative = CW). */
+#define KBD_KNOB_REVERSE_DIRECTION 0
+#endif
 #define KBD_KNOB_SAMPLE_PERIOD_US 250
 
 /* Restart this interval on every mode contact edge; require one valid contact. */
@@ -59,14 +65,41 @@
 #endif
 
 #define KBD_MAIN_THREAD_PRIORITY 2
+/* Compile-time RGB switch, shared by C and devicetree: 1 = enabled, 0 = disabled.
+ * This enables the feature; the user's lighting on/off state is restored from Flash.
+ * Edit here so the application and SPI/WS2812 nodes use the same setting.
+ */
+#ifndef KBD_RGB_ENABLE
+#define KBD_RGB_ENABLE 1
+#endif
+#if KBD_RGB_ENABLE != 0 && KBD_RGB_ENABLE != 1
+#error "KBD_RGB_ENABLE must be 0 or 1"
+#endif
 #define KBD_RGB_THREAD_PRIORITY 7
-#define KBD_RGB_THREAD_STACK_SIZE 1024
+/* Include headroom for Settings/NVS saves in the background RGB thread. */
+#define KBD_RGB_THREAD_STACK_SIZE 2048
 /*
- * RGB update rate. The RGB thread is lower priority than scan/report handling,
- * so visual effects should not delay keyboard input.
+ * RGB runs below the priority-2 scan thread. Scanning waits for a fresh TIMER
+ * event after each pass, allowing background calculation between scans.
  */
 #define KBD_RGB_THREAD_FPS 20
 #define KBD_RGB_THREAD_PERIOD_MS (1000 / KBD_RGB_THREAD_FPS)
+/* Brightness limit in the 8-bit range; clamp at both ends. */
+#define KBD_RGB_BRIGHTNESS_MAX 128U
+#define KBD_RGB_BRIGHTNESS_STEP 4U
+/* Higher speed = shorter fade: 8 levels from 2000 ms down to 250 ms. */
+#define KBD_RGB_SPEED_COUNT 8U
+#define KBD_RGB_SPEED_DEFAULT 4U
+#define KBD_RGB_FADE_TIME_STEP_MS 250U
+/* Ripple radius/width in key units. Limit concurrent waves to bounded RAM/CPU. */
+#define KBD_RGB_RIPPLE_MAX 16U
+#define KBD_RGB_RIPPLE_RANGE_U 20U
+#define KBD_RGB_RIPPLE_WIDTH_U 2U
+#define KBD_RGB_RIPPLE_TIME_MULTIPLIER 2U
+#define KBD_RGB_POWER_ON_DELAY_MS 1
+#define KBD_RGB_COMMAND_QUEUE_SIZE 16
+/* Coalesce key adjustments before writing a single RGB settings record. */
+#define KBD_RGB_SAVE_DELAY_MS 2000
 
 /*
  * 2.4G Gazell radio configuration.

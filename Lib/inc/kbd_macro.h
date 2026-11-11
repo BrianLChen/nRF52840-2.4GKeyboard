@@ -11,8 +11,8 @@
 #define KBD_MACRO_MAX_FRAMES 128U
 
 /* Each frame replaces the complete macro-owned key set, not the physical set.
- * at_ms is a nominal offset. Adjacent offsets define minimum firmware gaps:
- * the next gap starts when the previous accepted frame's transport drains.
+ * at_ms is an absolute offset from macro start, independent of TX completion.
+ * Scan scheduling can delay observation; it must never shift later deadlines.
  * Use one frame for simultaneous keys, strictly increasing offsets, and an
  * empty final frame. Codes use keymap.h bitmap positions, NOT HID usages.
  */
@@ -31,26 +31,30 @@ const struct kbd_macro_program *kbd_macro_program_get(uint8_t id);
 
 /* All runtime APIs are scan-thread only. No timers, threads or allocation.
  * Disabling forgets the old session; its queued reports must be invalidated
- * by the transport owner. Cancel instead submits a physical-only release in
- * the current session and waits for it to drain before allowing a restart.
+ * by the report/transport owner. Cancel stops generating macro frames; already
+ * queued states precede a physical-only release in the current session.
  */
 void kbd_macro_set_enabled(bool enabled);
 bool kbd_macro_start(uint8_t id, uint64_t now_ms);
 void kbd_macro_cancel(void);
 bool kbd_macro_active(void);
 
-/* Call on report-update slots AFTER obtaining a physical-only NKRO report.
- * transport_idle permits a new frame, never blocks physical input/retries.
+/* Advance ONE due frame. The scan owner must capture its merged snapshot before
+ * calling again. Loop until false to preserve every overdue press/release.
+ * No send/accept/drain event participates in scheduling these frames.
+ */
+bool kbd_macro_next_frame(uint64_t now_ms);
+/* Merge the current macro state into a physical-only NKRO report at capture
+ * time, never into an old queued report when transmitting it.
  * ordinary_key_limit=0 means NKRO; BLE uses 6. If the union exceeds that
  * limit, cancel the macro and leave the physical report untouched.
  */
 void kbd_macro_apply(uint8_t report[KBD_HID_KEYBOARD_REPORT_BYTES],
-		     uint64_t now_ms, bool transport_idle,
 		     uint8_t ordinary_key_limit);
-/* Call only when this slot's complete merged keyboard report is accepted,
- * or equals an already accepted snapshot in the SAME transport session.
- * Never call this on a failed submit or for a consumer-only report.
+/* Call when BOTH the snapshot queue and transport have drained. This only
+ * retires a finished/cancelled macro and allows restart/sleep; it cannot
+ * advance a frame or change any frame deadline.
  */
-void kbd_macro_report_accepted(void);
+void kbd_macro_report_drained(void);
 
 #endif

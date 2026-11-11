@@ -7,6 +7,7 @@
 #include <zephyr/dt-bindings/pinctrl/nrf-pinctrl.h>
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/led/led.h>
 #include "../Lib/inc/kbd_define.h"
 
 / {
@@ -22,17 +23,21 @@
 
 	aliases {
 		keyscan-spi = &spi0;
+		/* Dedicated scan cadence; TIMER0=MPSL, TIMER2=Gazell. */
+		keyscan-timer = &timer3;
 		kbd-knob = &kbd_knob;
+		kbd-rgb = &kbd_rgb;
 
 		/*
 		 * Original PCB wiring, all active-low (same pins as DK LED nodes):
 		 * NumLock=P0.14, CapsLock=P0.13, ScrollLock=P0.15.
-		 * P0.16 is reserved for charge indication and is not a HID LED.
+		 * P0.16 indicates BLE/Gazell connection, not a HID lock bit.
 		 * Adjust aliases/polarity when targeting a different PCB.
 		 */
 		kbd-led-numlock = &led1;
 		kbd-led-capslock = &led0;
 		kbd-led-scrolllock = &led2;
+		kbd-led-connection = &led3;
 	};
 
 	/* DK button0/button3 share the real encoder's A/B pins. */
@@ -73,6 +78,9 @@
 		 * Adjust the pin/polarity here for a different board.
 		 */
 		kbd-power-gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;
+		/* RGB is always powered on this PCB; P0.24 is not connected.
+		 * A future switched supply may add rgb-power-gpios here.
+		 */
 		/* Original System OFF wake input: external high wakes the MCU. */
 		kbd-wake-gpios = <&gpio1 7 (GPIO_ACTIVE_HIGH | GPIO_PULL_DOWN)>;
 		keyscan-load-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
@@ -86,14 +94,53 @@
 &uart0 { status = "disabled"; };
 &uart1 { status = "disabled"; };
 
+/* nRF hardware TIMER through Zephyr's counter driver, not the RTC k_timer.
+ * 16 MHz / 2^4 = 1 MHz: each tick is 1 us. The driver uses CC0 and
+ * COMPARE0_CLEAR for automatic periodic reload. Keep a normal IRQ (no zli),
+ * since its callback wakes the scan thread with k_sem_give().
+ * If changing the instance, update keyscan-timer above and avoid radio timers.
+ */
+&timer3 {
+	status = "okay";
+	prescaler = <4>;
+};
+
 /* I2C0 shares both the hardware instance and P0.26/P0.27 with scanning. */
 &i2c0 { status = "disabled"; };
 &i2c1 { status = "disabled"; };
 
-/* RGB is still a dummy. Configure SPI1 explicitly when RGB is implemented. */
-&spi1 { status = "disabled"; };
+&spi1 {
+	compatible = "nordic,nrf-spim";
+#if KBD_RGB_ENABLE
+	status = "okay";
+#else
+	status = "disabled";
+#endif
+	pinctrl-0 = <&kbd_rgb_spi1_default>;
+	pinctrl-1 = <&kbd_rgb_spi1_sleep>;
+	pinctrl-names = "default", "sleep";
+
+	kbd_rgb: ws2812@0 {
+		compatible = "worldsemi,ws2812-spi";
+#if KBD_RGB_ENABLE
+		status = "okay";
+#else
+		status = "disabled";
+#endif
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+		/* 84 key positions, plus two extra LEDs under the spacebar. */
+		chain-length = <86>;
+		color-mapping = <LED_COLOR_ID_RED LED_COLOR_ID_GREEN LED_COLOR_ID_BLUE>;
+		/* Match the working ws2812_spi example: one 8-bit SPI byte per bit. */
+		bits-per-symbol = <8>;
+		spi-one-frame = <0x70>;
+		spi-zero-frame = <0x40>;
+		reset-delay = <300>;
+	};
+};
 &spi2 { status = "disabled"; };
-/* DK SPI3 uses P1.13/P1.14/P1.15, overlapping CE# and future RGB wiring. */
+/* DK SPI3 uses P1.13/P1.14/P1.15, overlapping scan CE# and RGB MOSI. */
 &spi3 { status = "disabled"; };
 
 &pwm0 { status = "disabled"; };
@@ -109,8 +156,8 @@
 &nfct { status = "disabled"; };
 &ieee802154 { status = "disabled"; };
 
-/* Charge indication is not implemented; retain only the three HID LEDs. */
-&led3 { status = "disabled"; };
+/* Fourth active-low LED (P0.16) is now the wireless connection indicator. */
+&led3 { status = "okay"; };
 
 &spi0 {
 	/* SPIM uses EasyDMA; legacy nordic,nrf-spi does not. */
@@ -127,6 +174,20 @@
 };
 
 &pinctrl {
+	/* Working ws2812_spi example: MOSI = P1.15, SCK = P0.31; no MISO or CS. */
+	kbd_rgb_spi1_default: kbd_rgb_spi1_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_MOSI, 1, 15)>, <NRF_PSEL(SPIM_SCK, 0, 31)>;
+		};
+	};
+
+	kbd_rgb_spi1_sleep: kbd_rgb_spi1_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_MOSI, 1, 15)>, <NRF_PSEL(SPIM_SCK, 0, 31)>;
+			low-power-enable;
+		};
+	};
+
 	/* Original BSP wiring: SCK = P0.27, SCAN_OUT (MISO) = P0.26. */
 	kbd_scan_spi0_default: kbd_scan_spi0_default {
 		group1 {

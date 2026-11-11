@@ -15,6 +15,13 @@
 #define KBD_KEY_MACRO_2 0xff02
 #define KBD_KEY_MACRO_3 0xff03
 #define KBD_KEY_MACRO_CANCEL 0xff04
+#define KBD_KEY_RGB_TOGGLE 0xfe00
+#define KBD_KEY_RGB_COLOR_NEXT 0xfe01
+#define KBD_KEY_RGB_BRIGHTNESS_UP 0xfe02
+#define KBD_KEY_RGB_BRIGHTNESS_DOWN 0xfe03
+#define KBD_KEY_RGB_MODE_NEXT 0xfe04
+#define KBD_KEY_RGB_SPEED_UP 0xfe05
+#define KBD_KEY_RGB_SPEED_DOWN 0xfe06
 #define KBD_KEYMAP_LAYER_COUNT 2
 
 enum kbd_knob_direction {
@@ -33,6 +40,17 @@ enum kbd_keymap_action {
 	KBD_ACTION_MACRO_2 = 1U << 4,
 	KBD_ACTION_MACRO_3 = 1U << 5,
 	KBD_ACTION_MACRO_CANCEL = 1U << 6,
+};
+
+/* Separate from BLE/macro actions; color, effect and speed controls are distinct. */
+enum kbd_keymap_rgb_action {
+	KBD_RGB_ACTION_TOGGLE = 1U << 0,
+	KBD_RGB_ACTION_COLOR_NEXT = 1U << 1,
+	KBD_RGB_ACTION_BRIGHTNESS_UP = 1U << 2,
+	KBD_RGB_ACTION_BRIGHTNESS_DOWN = 1U << 3,
+	KBD_RGB_ACTION_MODE_NEXT = 1U << 4,
+	KBD_RGB_ACTION_SPEED_UP = 1U << 5,
+	KBD_RGB_ACTION_SPEED_DOWN = 1U << 6,
 };
 
 enum kbd_key_code {
@@ -147,6 +165,10 @@ uint16_t keymap_get_knob_code(uint8_t layer, enum kbd_knob_direction direction);
 uint8_t keymap_get_active_layer(void);
 /* Call once after debounce, before building reports, from the scan thread. */
 uint8_t keymap_update_actions(void);
+/* Drain RGB presses after keymap_update_actions(), from the same scan thread. */
+uint8_t keymap_take_rgb_actions(void);
+/* Drain physical rising edges, including Fn/internal keys, from the scan thread. */
+void keymap_take_rgb_presses(uint8_t presses[KBD_MATRIX_SCAN_BYTES]);
 /* A function press stays consumed until physical release, even if Fn changes. */
 bool keymap_is_action_key(uint16_t key_index);
 

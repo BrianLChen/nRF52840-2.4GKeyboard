@@ -201,6 +201,14 @@ static bool ready(uint8_t index)
 	return result;
 }
 
+bool kbd_ble_connected(void)
+{
+	k_mutex_lock(&transport_mutex, K_FOREVER);
+	bool result = initialized && active_conn != NULL;
+	k_mutex_unlock(&transport_mutex);
+	return result;
+}
+
 bool kbd_ble_keyboard_ready(void) { return ready(KEYBOARD_IDX); }
 bool kbd_ble_consumer_ready(void) { return ready(CONSUMER_IDX); }
 uint32_t kbd_ble_input_epoch(void) { return (uint32_t)atomic_get(&epoch); }

@@ -67,12 +67,11 @@ uint8_t knob_report_apply(uint8_t matrix_bits)
 			return matrix_bits;
 		}
 		if (pending_code == KBD_KEY_NONE) {
-			/* Positive gpio-qdec motion is CCW on this PCB; negative is CW.
-			 * Resolve once per step, including any wait for a held matrix key.
+			/* Resolve once per step, including any wait for a held matrix key.
 			 * Later Fn changes must not redirect this pending press/release.
 			 */
-			enum kbd_knob_direction direction = remaining > 0 ?
-				KBD_KNOB_CCW : KBD_KNOB_CW;
+			bool clockwise = KBD_KNOB_REVERSE_DIRECTION ? remaining > 0 : remaining < 0;
+			enum kbd_knob_direction direction = clockwise ? KBD_KNOB_CW : KBD_KNOB_CCW;
 			pending_code = keymap_get_knob_code(keymap_get_active_layer(), direction);
 			if (pending_code < CONSUMER_VOLUME_INCREASE ||
 			    pending_code > CONSUMER_AL_CALCULATOR) {

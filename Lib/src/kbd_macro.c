@@ -3,18 +3,18 @@
 #include <string.h>
 
 static bool enabled;
-static bool running, pending, draining, final_frame;
+static bool running, finishing;
 static const struct kbd_macro_program *program;
 static size_t frame_index;
-static uint64_t deadline_ms;
+static uint64_t started_ms;
 static uint8_t held[KBD_HID_KEYBOARD_REPORT_BYTES];
 
 static void reset_runtime(void)
 {
-	running = pending = draining = final_frame = false;
+	running = finishing = false;
 	program = NULL;
 	frame_index = 0;
-	deadline_ms = 0;
+	started_ms = 0;
 	memset(held, 0, sizeof(held));
 }
 
@@ -64,19 +64,18 @@ bool kbd_macro_start(uint8_t id, uint64_t now_ms)
 	reset_runtime();
 	program = candidate;
 	running = true;
-	deadline_ms = now_ms + program->frames[0].at_ms;
+	started_ms = now_ms;
 	return true;
 }
 
 void kbd_macro_cancel(void)
 {
-	if (!running || program == NULL) {
+	if (!running || finishing) {
 		return;
 	}
 	memset(held, 0, sizeof(held));
 	program = NULL;
-	pending = final_frame = true;
-	draining = false;
+	finishing = true;
 }
 
 bool kbd_macro_active(void)
@@ -84,34 +83,27 @@ bool kbd_macro_active(void)
 	return running;
 }
 
+bool kbd_macro_next_frame(uint64_t now_ms)
+{
+	if (!running || finishing || now_ms < started_ms ||
+	    now_ms - started_ms < program->frames[frame_index].at_ms) {
+		return false;
+	}
+	const struct kbd_macro_frame *frame = &program->frames[frame_index++];
+	memset(held, 0, sizeof(held));
+	for (size_t i = 0; i < frame->key_count; i++) {
+		uint16_t code = frame->keys[i];
+		held[code / 8U] |= 1U << (code % 8U);
+	}
+	finishing = frame_index == program->frame_count;
+	return true;
+}
+
 void kbd_macro_apply(uint8_t report[KBD_HID_KEYBOARD_REPORT_BYTES],
-		     uint64_t now_ms, bool transport_idle,
 		     uint8_t ordinary_key_limit)
 {
 	if (!running) {
 		return;
-	}
-	if (draining && transport_idle) {
-		draining = false;
-		if (final_frame) {
-			reset_runtime();
-			return;
-		}
-		/* Start the next gap after drain, avoiding compressed pulses on a
-		 * slow link. Physical traffic can stretch the macro, never stop scan.
-		 */
-		deadline_ms = now_ms + program->frames[frame_index].at_ms -
-			program->frames[frame_index - 1].at_ms;
-	}
-	if (!pending && !draining && transport_idle && now_ms >= deadline_ms) {
-		const struct kbd_macro_frame *frame = &program->frames[frame_index];
-		memset(held, 0, sizeof(held));
-		for (size_t i = 0; i < frame->key_count; i++) {
-			uint16_t code = frame->keys[i];
-			held[code / 8U] |= 1U << (code % 8U);
-		}
-		pending = true;
-		final_frame = frame_index + 1 == program->frame_count;
 	}
 	if (ordinary_key_limit) {
 		unsigned int count = 0;
@@ -131,11 +123,9 @@ void kbd_macro_apply(uint8_t report[KBD_HID_KEYBOARD_REPORT_BYTES],
 	}
 }
 
-void kbd_macro_report_accepted(void)
+void kbd_macro_report_drained(void)
 {
-	if (running && pending) {
-		pending = false;
-		draining = true;
-		frame_index++;
+	if (running && finishing) {
+		reset_runtime();
 	}
 }
