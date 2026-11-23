@@ -66,7 +66,9 @@ def read_codes(header):
     text = re.sub(r"/\*.*?\*/|//[^\r\n]*", "", text, flags=re.S)
     matches = re.findall(
         r"\b((?:KEYBOARD_|MODIFIER_|CONSUMER_)\w+)\s*=|"
-        r"#define\s+(KBD_KEY_(?:NONE|FN|PAIRING|DEVICE_SWITCH|MACRO_[0-3]|MACRO_CANCEL))\b", text)
+        r"#define\s+(KBD_KEY_(?:NONE|FN|PAIRING|DEVICE_SWITCH|MACRO_[0-3]|MACRO_CANCEL|"
+        r"RGB_TOGGLE|RGB_COLOR_NEXT|RGB_BRIGHTNESS_UP|RGB_BRIGHTNESS_DOWN|"
+        r"RGB_MODE_NEXT|RGB_SPEED_UP|RGB_SPEED_DOWN))\b", text)
     return list(dict.fromkeys(first or second for first, second in matches))
 
 
@@ -215,26 +217,31 @@ class KeymapDocument:
         return result.encode("utf-8")
 
     def save(self):
-        if self.path.read_bytes() != self.original_bytes:
-            raise KeymapError("文件已被其他程序修改。请先重新加载，避免覆盖外部修改。")
-        if not self.changes:
-            return None
-        output = self.render()
-        backup = self.path.with_name(self.path.name + "." + datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".bak")
-        with backup.open("xb") as stream:
-            stream.write(self.original_bytes)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".keymap-", suffix=".tmp", delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(output)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if self.path.read_bytes() != self.original_bytes:
-                raise KeymapError("保存期间文件被外部修改，请重新加载。")
-            os.replace(temporary, self.path)
-        finally:
-            if temporary is not None and temporary.exists():
-                temporary.unlink()
-        self.__init__(self.path)
+        backup = save_config_bytes(self.path, self.original_bytes, self.render())
+        if backup:
+            self.__init__(self.path)
         return backup
+
+
+def save_config_bytes(path, original, output):
+    if path.read_bytes() != original:
+        raise KeymapError("文件已被其他程序修改。请先重新加载，避免覆盖外部修改。")
+    if output == original:
+        return None
+    backup = path.with_name(path.name + "." + datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".bak")
+    with backup.open("xb") as stream:
+        stream.write(original)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".keymap-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(output)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.read_bytes() != original:
+            raise KeymapError("保存期间文件被外部修改，请重新加载。")
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return backup

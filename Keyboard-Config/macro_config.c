@@ -3,7 +3,8 @@
 
 /* Fn+F6 test: hold W physically while playing to verify independent input.
  * Nominal timeline: A -> A+B -> B -> none -> C+D -> none.
- * Firmware gaps are minimums; scan quantization and transport drain add time.
+ * Offsets are relative to macro start. Scan/transport latency may delay delivery
+ * but does not move subsequent frame deadlines.
  */
 static const struct kbd_macro_frame demo_frames[] = {
 	{ .at_ms =   0, .key_count = 1, .keys = { KEYBOARD_A } },

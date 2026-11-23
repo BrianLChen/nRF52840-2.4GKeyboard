@@ -5,13 +5,14 @@ import math
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from keyboard_layout import KEYS, KEY_BY_INDEX, category, label
+from keyboard_layout import KEYS, KEY_BY_INDEX, category, keycap_label, label
 from keymap_model import FN, KNOB_DIRECTIONS, KeymapDocument, KeymapError, is_knob_code
 from header_source import choose_header, read_header
+from build_settings import BuildDialog, BuildSettings
 
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_KEYMAP = HERE.parent / "keymap.c"
+DEFAULT_KEYMAP = HERE.parents[1] / "Lib" / "src" / "keymap.c"
 BG = "#f3f5f9"
 INK = "#18263b"
 MUTED = "#67768d"
@@ -79,6 +80,7 @@ class KeyboardEditor:
         ttk.Button(header, text="重新加载", command=self.reload).pack(side="right", padx=(10, 0))
         ttk.Button(header, text="打开文件…", command=self.open_file).pack(side="right")
         ttk.Button(header, text="宏编辑器…", command=self.open_macros).pack(side="right", padx=(0, 10))
+        ttk.Button(header, text="构建设置…", command=self.open_build_settings).pack(side="right", padx=(0, 10))
         file_row = ttk.Frame(outer)
         file_row.pack(fill="x", pady=(18, 12))
         ttk.Button(file_row, text="选择头文件…", command=self.change_header).pack(side="right", padx=(10, 0))
@@ -119,7 +121,8 @@ class KeyboardEditor:
             text="① 点击物理按键  →  ② 搜索并选择功能  →  ③ 应用到按键  →  ④ 保存\n"
                  "Fn 移位会交换两层对应键值；将 Fn 改为普通键时也会联动两层。\n"
                  "旋钮：点击圆形键设置按压，点击两侧弧形箭头设置旋转；支持媒体功能或禁用。\n"
-                 "保存前自动备份。修改进入固件还需同步到 Lib/src/keymap.c，再编译烧录。",
+                   "RGB：在右侧“RGB 灯光”分类绑定开关、效果、换色、亮度和速度增减；支持按键与旋钮按压。\n"
+                 "保存前自动备份，写回顶部显示的源文件。固件构建使用 Lib/src/keymap.c，需编译烧录。",
             wraplength=760, justify="left")
         self.help_label.pack(anchor="w", pady=(8, 0))
 
@@ -130,16 +133,17 @@ class KeyboardEditor:
         right.rowconfigure(7, weight=1)
         ttk.Label(right, text="当前按键", style="Card.TLabel", foreground=MUTED).grid(row=0, column=0, sticky="w")
         ttk.Label(right, textvariable=self.selected_text, style="Card.TLabel", font=("Microsoft YaHei UI", 16, "bold")).grid(row=1, column=0, sticky="w", pady=(6, 4))
-        ttk.Label(right, textvariable=self.current_text, style="Card.TLabel").grid(row=2, column=0, sticky="w")
+        ttk.Label(right, textvariable=self.current_text, style="Card.TLabel", wraplength=275).grid(row=2, column=0, sticky="w")
         ttk.Label(right, textvariable=self.code_text, style="Card.TLabel", foreground=MUTED, wraplength=275).grid(row=3, column=0, sticky="w", pady=(4, 14))
         search_row = ttk.Frame(right, style="Card.TFrame")
         search_row.grid(row=4, column=0, sticky="ew")
         ttk.Label(search_row, text="搜索功能 / C 常量", style="Card.TLabel").pack(anchor="w", pady=(0, 5))
         self.search_entry = ttk.Entry(search_row, textvariable=self.search, font=("Microsoft YaHei UI", 10))
         self.search_entry.pack(fill="x")
-        combo = ttk.Combobox(right, textvariable=self.group, state="readonly", values=["全部", "普通按键", "修饰键", "媒体", "宏", "内部功能"])
-        combo.grid(row=5, column=0, sticky="ew", pady=8)
-        combo.bind("<<ComboboxSelected>>", lambda _: self.filter_codes())
+        self.group_combo = ttk.Combobox(right, textvariable=self.group, state="readonly",
+            values=["全部", "普通按键", "修饰键", "媒体", "宏", "RGB 灯光", "内部功能"])
+        self.group_combo.grid(row=5, column=0, sticky="ew", pady=8)
+        self.group_combo.bind("<<ComboboxSelected>>", lambda _: self.filter_codes())
         ttk.Label(right, textvariable=self.pending_text, style="Card.TLabel", foreground=BLUE, wraplength=270).grid(row=6, column=0, sticky="w", pady=(0, 8))
         list_frame = ttk.Frame(right, style="Card.TFrame")
         list_frame.grid(row=7, column=0, sticky="nsew")
@@ -261,16 +265,26 @@ class KeyboardEditor:
             shape(x, y + 2, x2, y2 + 2, fill="#cdd6e3", outline="")
             shape(x, y, x2, y2, fill=fill, outline=outline, width=2 if selected else 1)
             font_size = max(7, min(12, int(unit * .19)))
-            name = label(code)
+            name = keycap_label(code)
             if code.startswith("MODIFIER_"):
                 name = name.split(" ", 1)[-1]
             if name == "Backspace" and key.width < 1.5:
                 name = "Bksp"
-            c.create_text((x + x2) / 2, (y + y2) / 2 - 3, text=name, width=max(12, x2 - x - 5),
-                          fill="white" if selected else INK, font=("Microsoft YaHei UI", font_size, "bold"))
+            function_item = c.create_text((x + x2) / 2, (y + y2) / 2 - 3, text=name, width=max(12, x2 - x - 5),
+                          fill="white" if selected else INK, font=("Microsoft YaHei UI", font_size, "bold"),
+                          tags=(f"key_function_{key.index}",))
             if key.knob or name != key.legend:
-                c.create_text((x + x2) / 2, y2 - 7, text="按压" if key.knob else key.legend,
-                              fill="#dbe5ff" if selected else MUTED, font=("Microsoft YaHei UI", max(6, font_size - 3)))
+                legend_item = c.create_text((x + x2) / 2, y2 - 7, text="按压" if key.knob else key.legend,
+                              fill="#dbe5ff" if selected else MUTED, font=("Microsoft YaHei UI", max(6, font_size - 3)),
+                              tags=(f"key_legend_{key.index}",))
+                if "\n" in name and c.bbox(function_item)[3] >= c.bbox(legend_item)[1] - 2:
+                    c.itemconfigure(function_item, text=name.split("\n")[-1], width=0, anchor="s")
+                    for compact_size in range(font_size, 4, -1):
+                        c.itemconfigure(function_item, font=("Microsoft YaHei UI", compact_size, "bold"))
+                        bounds = c.bbox(function_item)
+                        if bounds[2] - bounds[0] <= x2 - x - 4:
+                            break
+                    c.coords(function_item, (x + x2) / 2, c.bbox(legend_item)[1] - 2)
         self.draw_knob_arrows(ox, oy, unit)
         self.help_label.configure(wraplength=max(300, width - 40))
 
@@ -385,7 +399,7 @@ class KeyboardEditor:
             messagebox.showerror("保存失败", str(exc), parent=self.root)
             return False
         self.refresh()
-        self.status.set(f"保存成功。备份：{backup.name}。固件源文件尚未同步。")
+        self.status.set(f"保存成功：{self.path}。备份：{backup.name}。")
         return True
 
     def may_discard(self):
@@ -405,6 +419,26 @@ class KeyboardEditor:
                                           filetypes=[("C 源文件", "*.c"), ("所有文件", "*.*")])
         if path:
             self.load(path)
+
+    def open_build_settings(self):
+        directory = self.header_path.parent if self.header_path else self.path.parent
+        if self.path == HERE.parent / "keymap.c" and not (directory / "kbd_define.h").exists():
+            project_inc = HERE.parents[1] / "Lib" / "inc"
+            if project_inc.is_dir():
+                directory = project_inc
+        path = filedialog.askopenfilename(parent=self.root, title="选择固件构建配置头文件",
+            initialdir=directory, initialfile="kbd_define.h",
+            filetypes=[("C 头文件", "*.h"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            document = BuildSettings(path)
+        except (OSError, KeymapError) as exc:
+            messagebox.showerror("构建设置读取失败", str(exc), parent=self.root)
+            return
+        dialog = BuildDialog(self.root, document)
+        if dialog.result:
+            self.status.set(f"已保存构建设置：{document.path}。备份：{dialog.result.name}")
 
     def open_macros(self):
         from macro_editor import MacroEditor

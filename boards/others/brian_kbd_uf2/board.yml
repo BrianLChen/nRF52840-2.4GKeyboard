@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+board:
+  name: brian_kbd_uf2
+  full_name: Brian nRF52840 Keyboard (Adafruit UF2, MBR only)
+  vendor: others
+  socs:
+    - name: nrf52840

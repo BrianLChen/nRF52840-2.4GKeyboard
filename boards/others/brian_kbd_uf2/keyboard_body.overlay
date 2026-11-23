@@ -1,0 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/* Select with DTC_OVERLAY_FILE, replacing Keyboard_Body/app.overlay.
+ * Reuse the same USB HID interface without duplicating its report settings.
+ */
+#include "../brian_kbd/keyboard_body.overlay"

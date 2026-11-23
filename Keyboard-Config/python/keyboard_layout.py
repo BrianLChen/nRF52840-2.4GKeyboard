@@ -56,6 +56,10 @@ LABELS = {
     "KBD_KEY_MACRO_0": "宏 0", "KBD_KEY_MACRO_1": "宏 1",
     "KBD_KEY_MACRO_2": "宏 2", "KBD_KEY_MACRO_3": "宏 3",
     "KBD_KEY_MACRO_CANCEL": "取消宏",
+    "KBD_KEY_RGB_TOGGLE": "RGB 开关", "KBD_KEY_RGB_COLOR_NEXT": "RGB 下一颜色",
+    "KBD_KEY_RGB_BRIGHTNESS_UP": "RGB 亮度+", "KBD_KEY_RGB_BRIGHTNESS_DOWN": "RGB 亮度−",
+    "KBD_KEY_RGB_MODE_NEXT": "RGB 下一效果",
+    "KBD_KEY_RGB_SPEED_UP": "RGB 速度+", "KBD_KEY_RGB_SPEED_DOWN": "RGB 速度−",
     "KEYBOARD_ESCAPE": "Esc", "KEYBOARD_BACKSPACE": "Backspace",
     "KEYBOARD_CAPS_LOCK": "Caps Lock", "KEYBOARD_PRINTSCREEN": "PrtSc",
     "KEYBOARD_PAGEUP": "PgUp", "KEYBOARD_PAGEDOWN": "PgDn",
@@ -69,6 +73,12 @@ LABELS = {
     "CONSUMER_VOLUME_INCREASE": "音量 +", "CONSUMER_VOLUME_DECREASE": "音量 −",
     "CONSUMER_NEXT_TRACK": "下一曲", "CONSUMER_PREVIOUS_TRACK": "上一曲",
     "CONSUMER_STOP": "停止", "CONSUMER_AL_CALCULATOR": "计算器",
+}
+KEYCAP_LABELS = {
+    "KBD_KEY_RGB_TOGGLE": "RGB\n开关", "KBD_KEY_RGB_COLOR_NEXT": "RGB\n换色",
+    "KBD_KEY_RGB_BRIGHTNESS_UP": "RGB\n亮度+", "KBD_KEY_RGB_BRIGHTNESS_DOWN": "RGB\n亮度−",
+    "KBD_KEY_RGB_MODE_NEXT": "RGB\n效果",
+    "KBD_KEY_RGB_SPEED_UP": "RGB\n速度+", "KBD_KEY_RGB_SPEED_DOWN": "RGB\n速度−",
 }
 for side, chinese in [("LEFT", "左"), ("RIGHT", "右")]:
     for suffix, label in [("CTRL", "Ctrl"), ("SHIFT", "Shift"), ("ALT", "Alt"), ("UI", "Win")]:
@@ -84,7 +94,13 @@ def label(code):
     return code
 
 
+def keycap_label(code):
+    return KEYCAP_LABELS.get(code, label(code))
+
+
 def category(code):
+    if code.startswith("KBD_KEY_RGB_"):
+        return "RGB 灯光"
     if code.startswith("KBD_KEY_MACRO_"):
         return "宏"
     if code.startswith("CONSUMER_"):

@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/dts-v1/;
+
+#include <nordic/nrf52840_qiaa.dtsi>
+/* Share the keyboard PCB wiring, NOT the Feather board pin assignment. */
+#include "../brian_kbd/hardware.dtsi"
+
+/ {
+	model = "Brian nRF52840 Keyboard (UF2, MBR only)";
+	compatible = "brian,kbd-nrf52840-uf2";
+
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+		zephyr,code-partition = &code_partition;
+		zephyr,settings-partition = &storage_partition;
+	};
+};
+
+&flash0 {
+	/*
+	 * Modified Adafruit RELEASE bootloader with MBR only, no S140.
+	 * INFO_UF2.TXT must report "SoftDevice: not found": the bootloader
+	 * checks the application vectors immediately after the 4 KiB MBR.
+	 * All ranges are half-open. UF2 app writes must stop at 0xEA000,
+	 * unlike the SDK's stock Feather layout, which allows 0xEC000.
+	 * The application runs NCS SDC/MPSL, not the legacy S140 SoftDevice.
+	 */
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		reserved_partition: partition@0 {
+			label = "Nordic MBR";
+			reg = <0x00000000 0x00001000>;
+			read-only;
+		};
+
+		code_partition: partition@1000 {
+			label = "Application";
+			reg = <0x00001000 0x000e9000>;
+		};
+
+		/* BLE bonds and RGB settings share this UF2-preserved data area.
+		 * Do not reuse the original board's 0xF8000 storage address.
+		 */
+		storage_partition: partition@ea000 {
+			label = "storage";
+			reg = <0x000ea000 0x0000a000>;
+		};
+
+		/* Includes code, CF2, MBR parameters and bootloader settings. */
+		boot_partition: partition@f4000 {
+			label = "Adafruit UF2 bootloader";
+			reg = <0x000f4000 0x0000c000>;
+			read-only;
+		};
+	};
+};
